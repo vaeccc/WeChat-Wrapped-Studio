@@ -82,3 +82,7 @@ pytest 167 项通过，Ruff、ESLint、Prettier 和前端构建通过。使用 M
 ## 年度报告 DEMO 页面
 
 前端新增完整年度叙事预览和独立合成数据。`frontend` 的 Node 24 测试：5 项通过，覆盖 12 个月、全部/好友/群聊范围隔离、账号隔离、稳定 ID 去重、消息类型和发送方向。`npm run build`、`npm run lint` 与 `npm run format:check` 均通过。全量后端回归：167 项通过，Ruff 通过（有 1 条 Starlette/httpx 弃用警告）。视觉页面由用户在本地浏览器自行检查；未采集浏览器截图。实际本地地址为 `http://127.0.0.1:15173/`。演示数据不是真实微信记录，不代表数据覆盖已验证。
+
+## 冻结 SQLite 副本只读报告接入
+
+新增本地只读 Adapter、`/api/local-data/real-report` 聚合路由及 DEMO/REAL DATA 来源开关。SQLite 使用 `mode=ro&immutable=1`、`query_only`，消息页基于 rowid、最多 500 条，并保存 ID、原始类型、发送者引用、排序序号和时间等必要元数据；报告接口只返回统计，不返回正文。跨分库候选不自动去重，类型映射和发送方向未验证时不推断。全量回归 172 项通过，Ruff 通过；前端 5 项测试、构建、ESLint 与 Prettier 通过。真实副本运行结果和详细覆盖数字仅保存在本机忽略目录 `.runtime`，没有提交到仓库。

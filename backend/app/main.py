@@ -1,12 +1,15 @@
 import os
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
+from app.adapters.local_snapshot.reader import load_real_snapshot, report_for_scope
 from app.adapters.wechat_data_analysis.client import UpstreamClient
 
 app = FastAPI(title="WeChat Wrapped Studio", version="0.1.0")
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 @app.middleware("http")
@@ -36,3 +39,24 @@ async def diagnose(url: str = Query(default="")):
         raise HTTPException(400, str(exc)) from exc
     except (httpx.HTTPError, ValueError, KeyError) as exc:
         raise HTTPException(502, "上游服务或 OpenAPI 不可用") from exc
+
+
+@app.get("/api/local-data/real-report")
+def local_real_report(
+    year: int = Query(default=2025, ge=2025, le=2025),
+    kind: str = Query(default="all", pattern="^(all|person|group)$"),
+    conversation_id: str | None = Query(default=None, max_length=32),
+):
+    """Read an existing frozen snapshot locally and return aggregate report data only."""
+    root = _PROJECT_ROOT / ".runtime" / "stage1d-private"
+    try:
+        snapshot = load_real_snapshot(str(root), year)
+        return report_for_scope(snapshot, kind=kind, conversation_id=conversation_id)
+    except ValueError as exc:
+        message = str(exc)
+        if message in {
+            "no valid frozen local snapshot was found",
+            "private snapshot directory is unavailable",
+        }:
+            raise HTTPException(404, "没有可用的本地冻结数据库副本") from None
+        raise HTTPException(400, "本地报告范围无效或副本读取未通过校验") from None
