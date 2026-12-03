@@ -48,5 +48,9 @@ def test_diagnostic_offline(monkeypatch):
     assert result["healthy"] and result["version"] == "test"
     assert all(not e["enabled"] and not e["present"] for e in result["endpoints"])
     classes = {item["path"]: item["audit_class"] for item in result["endpoints"]}
-    assert classes["/api/chat/accounts"] == classes["/api/chat/sessions"] == "D"
+    assert all(classes[path] == "D" for path in (
+        "/api/chat/accounts", "/api/chat/account_info", "/api/chat/contacts",
+        "/api/chat/sessions", "/api/chat/contacts/profile", "/api/chat/contacts/group_members",
+        "/api/chat/messages", "/api/chat/messages/daily_counts",
+    ))
     assert "A" not in classes.values()

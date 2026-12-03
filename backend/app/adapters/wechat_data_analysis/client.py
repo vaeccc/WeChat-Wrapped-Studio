@@ -8,7 +8,13 @@ DIAGNOSTIC_PATHS = frozenset({"/api/health", "/openapi.json"})
 # source. The installed executable has not been matched to that source.
 AUDIT_CLASSES = {
     "/api/chat/accounts": "D",
+    "/api/chat/account_info": "D",
+    "/api/chat/contacts": "D",
     "/api/chat/sessions": "D",
+    "/api/chat/contacts/profile": "D",
+    "/api/chat/contacts/group_members": "D",
+    "/api/chat/messages": "D",
+    "/api/chat/messages/daily_counts": "D",
 }
 EXPECTED = {
     "/api/chat/accounts": (),

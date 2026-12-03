@@ -15,12 +15,18 @@
 | GET 接口 | 类别 | 已发现的调用链或未闭合点 |
 | --- | --- | --- |
 | `/api/chat/accounts` | D | `routers/chat.py:list_chat_accounts` 对满足条件的 direct 账号调用 `SNS_REALTIME_AUTOSYNC.ensure_account(..., schedule_startup=True)`；`sns_realtime_autosync.py:ensure_account` 可安排启动同步。没有 source 参数，禁止调用。 |
-| `/api/chat/account_info` | C | `get_chat_account_info` 调用 `resolve_chat_account_context` 和 `_chat_account_context_public`，涉及实时状态和账号上下文；没有 source 参数，辅助路径与二进制尚未闭合。 |
+| `/api/chat/account_info` | D | `resolve_chat_account_context` 可写 `_source.json`；没有 source 参数。 |
 | `/api/chat/sessions` | D | `list_chat_sessions` 在缺少缓存时调用 `build_session_last_message_table` 自修复；`session_last_message.py` 包含建表和 commit。即使显式 decrypted 也不能把 GET 等同于只读。 |
-| `/api/chat/contacts` | C | `_run_contacts_read_with_fallback` → `_collect_contacts_for_account` → 多个 contact/session 查询；decrypted 分支使用普通 `sqlite3.connect`，并非强制只读 URI。存在头像 URL，不能自动请求头像。 |
-| `/api/chat/contacts/profile` | C | `_run_contacts_read_with_fallback` → `_get_contact_profile_decrypted`；连接、日志及所有辅助路径尚未完成闭合审计。 |
-| `/api/chat/contacts/group_members` | C | `_run_contacts_read_with_fallback` → `read_members`；decrypted 分支用普通 SQLite 连接并 SELECT，返回 `hasMore`、`nextOffset`。普通连接及 SQLite 附属文件副作用尚未排除。 |
-| `/api/chat/messages` | C | `_collect_chat_messages` 等读取和消息后处理路径复杂；源码还存在默认 source 为空时的 realtime→decrypted 自修复写入。显式 decrypted 不满足该自修复分支条件，但不足以证明完整调用链无副作用。 |
-| `/api/chat/messages/daily_counts` | C | `get_chat_message_daily_counts` → `_connect_realtime_for_chat_source` → `_iter_message_db_paths`；decrypted 查询明确使用 `mode=ro`，SQL 聚合用系统本地时间。日志、文件发现、SQLite WAL 和二进制尚未完全核实，不能升级为 B/A。 |
+| `/api/chat/contacts` | D | 账号解析可能写 `_source.json`；此外 decrypted 分支使用普通 `sqlite3.connect`。 |
+| `/api/chat/contacts/profile` | D | 账号解析可能写 `_source.json`；之后 `_run_contacts_read_with_fallback` 调用联系人资料读取。 |
+| `/api/chat/contacts/group_members` | D | 账号解析可能写 `_source.json`；decrypted 分支普通 SQLite 连接并 SELECT，返回 `hasMore`、`nextOffset`。 |
+| `/api/chat/messages` | D | 账号解析可能写 `_source.json`；默认 source 为空时还存在 realtime→decrypted 自修复写入。显式 decrypted 可避开该自修复条件，但不能避开账号解析。 |
+| `/api/chat/messages/daily_counts` | D | 账号解析可能写 `_source.json`；之后 decrypted 消息分库聚合使用 `mode=ro`，SQL 聚合用系统本地时间。 |
 
 联系人 fallback 在已检查源码中由 realtime 失败回退 decrypted；不能据此推断所有其他路由的回退行为。messages 的源码还提供普通 offset 和 progressive 的 `nextScanOffset` / `nextFilterOffset`，`total` 在部分路径是 `offset + page + hasMore` 的估算；缺少真实版本的分页完整性证明。本次没有调用上述八个数据接口，也没有检查或修改微信数据库。日常上游进程可能自行写文件；未取得前后文件快照，因此不能声称上游目录未变化。
+
+## Stage 1D：共享账号解析副作用
+
+公开源码 `chat_helpers.py:_resolve_account_dir` 调用 `chat_accounts.py:resolve_chat_account_context`，后者在存在 source 信息时调用 `_maybe_write_source_info`；满足条件时创建账号目录或写入 `_source.json`。`account_info` 直接调用该解析函数，联系人、会话、消息、daily_counts 经 `_resolve_account_dir` 调用。故所有八条重点接口按项目禁止写入原项目文件的要求列为 D；这是源码中存在条件写入路径，并非声称每次请求都会写入。源码与二进制一致性仍未证明，均未实际调用。
+
+Stage 1D 仅对经用户暂停上游后的 SQLite 文件进行文件级读取和副本研究，不通过 SQLite 打开源文件。副本上的只读验证、哈希范围和限制见 [READ_ONLY_VALIDATION_REPORT.md](READ_ONLY_VALIDATION_REPORT.md)。这些检查未覆盖上游整个目录的系统级文件访问，也不能证明所有账号和数据的绝对完整性。
