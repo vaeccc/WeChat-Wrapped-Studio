@@ -137,6 +137,26 @@ class MessageCache:
             items.append(item)
         return items
 
+    def remove_scope(self, scope: Scope) -> int:
+        """Delete one exact local scope atomically; never discover or touch source files."""
+        scope.validate()
+        keys = (scope.account, scope.conversation, scope.snapshot)
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            deleted = self._conn.execute(
+                "DELETE FROM cache_messages WHERE account=? AND conversation=? AND snapshot=?",
+                keys,
+            ).rowcount
+            self._conn.execute(
+                "DELETE FROM cache_scopes WHERE account=? AND conversation=? AND snapshot=?", keys
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        return deleted
+
     def save_batch(
         self, scope: Scope, messages: list[NormalizedMessage], *, expected_cursor: int,
         next_cursor: int, source_exhausted: bool = False,

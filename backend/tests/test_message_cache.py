@@ -115,6 +115,37 @@ def test_read_page_is_scoped_bounded_and_ordered_by_id(cache):
         cache.read_messages(scope, limit=501)
 
 
+def test_remove_scope_deletes_only_exact_account_conversation_snapshot(cache):
+    selected = Scope("account-a", "conversation-a", HASH)
+    other_account = Scope("account-b", "conversation-a", HASH)
+    other_conversation = Scope("account-a", "conversation-b", HASH)
+    other_snapshot = Scope("account-a", "conversation-a", "b" * 64)
+    cache.save_batch(selected, [message("id")], expected_cursor=0, next_cursor=1)
+    cache.save_batch(other_account, [message("id", account="account-b")],
+                     expected_cursor=0, next_cursor=1)
+    cache.save_batch(other_conversation, [message("id", conversation="conversation-b")],
+                     expected_cursor=0, next_cursor=1)
+    cache.save_batch(other_snapshot, [message("id")], expected_cursor=0, next_cursor=1)
+    assert cache.remove_scope(selected) == 1
+    assert cache.state(selected).message_count == 0 and cache.read_messages(selected) == []
+    for scope in (other_account, other_conversation, other_snapshot):
+        assert cache.state(scope).message_count == 1 and len(cache.read_messages(scope)) == 1
+    assert cache.remove_scope(selected) == 0
+
+
+def test_remove_scope_rolls_back_if_checkpoint_deletion_fails(cache):
+    scope = Scope("account-a", "conversation-a", HASH)
+    cache.save_batch(scope, [message("id")], expected_cursor=0, next_cursor=1)
+    cache._conn.execute(
+        "CREATE TRIGGER reject_scope_delete BEFORE DELETE ON cache_scopes "
+        "BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        cache.remove_scope(scope)
+    assert cache.state(scope).message_count == 1
+    assert len(cache.read_messages(scope)) == 1
+
+
 def test_cache_does_not_create_until_explicitly_opened(tmp_path, monkeypatch):
     monkeypatch.setattr(message_cache, "_PROJECT_ROOT", tmp_path)
     assert not (tmp_path / ".runtime").exists()
