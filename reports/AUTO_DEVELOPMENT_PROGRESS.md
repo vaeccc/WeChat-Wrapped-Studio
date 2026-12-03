@@ -2,10 +2,10 @@
 
 更新时间：2026-12-03。
 
-- 已有基础：本地诊断、安全白名单、离线候选消息模型、单表分页研究；最近已推送基础提交 `8b76f88`。
+- 已有基础：本地诊断、安全白名单、离线候选消息模型、单表分页及跨分库候选审计；最近已推送基础提交 `1945427`。
 - 当前阶段：Stage 1D 数据源研究，正式读取安全验收尚未通过。
-- 本次新增：`backend/app/research/shard_overlap.py` 和模拟测试，在单账号已验证副本范围内查找跨分库相同服务器 ID 的候选与冲突；不导出标识或正文。更新测试、安全、验证和开发计划文档。
-- 验证：真实副本研究和自动化测试见 `docs/READ_ONLY_VALIDATION_REPORT.md`、`docs/TEST_REPORT.md`；提交主题为 `Audit cross-shard duplicate candidates`，提交记录以 Git 历史为准。
+- 本次新增：隔离的合成 WAL 测试，比较仅复制主库与 SQLite Backup API，并记录源 SHM 可能变化的安全证据；未连接真实源库。
+- 验证：真实副本研究和自动化测试见 `docs/READ_ONLY_VALIDATION_REPORT.md`、`docs/TEST_REPORT.md`；提交主题为 `Investigate WAL snapshot side effects`，提交记录以 Git 历史为准。
 - 未解决：安全快照/WAL、缺失分库、账号身份与发送方向、正文和类型映射，以及没有 server ID 或 ID 不同的跨库重复。八个上游数据接口仍禁用。
 - 下一步：在合成数据上继续验证快照一致性和保守完整性策略；真实读取安全通过前不连接正式 Adapter 或生成真实报告。
 
