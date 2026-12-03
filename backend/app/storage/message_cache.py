@@ -39,6 +39,15 @@ class CacheState:
     coverage: str = "unverified"
 
 
+@dataclass(frozen=True)
+class CatalogProgress:
+    cursor: int = 0
+    item_count: int = 0
+    state: str = "not_started"
+    error_code: str | None = None
+    coverage: str = "unverified"
+
+
 def _private_cache_path() -> Path:
     root = _PROJECT_ROOT.resolve(strict=True)
     runtime = root / ".runtime"
@@ -111,6 +120,12 @@ class MessageCache:
               data TEXT NOT NULL, PRIMARY KEY(account, snapshot, conversation),
               FOREIGN KEY(account, snapshot) REFERENCES catalog_accounts(account, snapshot)
             );
+            CREATE TABLE IF NOT EXISTS catalog_progress (
+              account TEXT NOT NULL, snapshot TEXT NOT NULL, category TEXT NOT NULL,
+              cursor INTEGER NOT NULL, item_count INTEGER NOT NULL, state TEXT NOT NULL,
+              error_code TEXT, PRIMARY KEY(account, snapshot, category),
+              FOREIGN KEY(account, snapshot) REFERENCES catalog_accounts(account, snapshot)
+            );
         """)
 
     def close(self) -> None:
@@ -151,6 +166,12 @@ class MessageCache:
                 (account, snapshot),
             )
             for table, identifier, payload in prepared:
+                category = "contacts" if table == "catalog_contacts" else "conversations"
+                if self._conn.execute(
+                    "SELECT 1 FROM catalog_progress WHERE account=? AND snapshot=? AND category=?",
+                    (account, snapshot, category),
+                ).fetchone():
+                    raise ValueError("catalog category is managed by paged import")
                 # Table and identifier column are fixed internal literals.
                 column = "username" if table == "catalog_contacts" else "conversation"
                 existing = self._conn.execute(
@@ -176,11 +197,142 @@ class MessageCache:
             "SELECT account,snapshot FROM catalog_accounts ORDER BY account,snapshot"
         ).fetchall()
 
+    def catalog_state(self, *, account: str, snapshot: str, category: str) -> CatalogProgress:
+        Scope(account, "catalog", snapshot).validate()
+        if category not in ("contacts", "conversations"):
+            raise ValueError("invalid catalog category")
+        row = self._conn.execute(
+            "SELECT cursor,item_count,state,error_code FROM catalog_progress "
+            "WHERE account=? AND snapshot=? AND category=?", (account, snapshot, category),
+        ).fetchone()
+        if not row:
+            return CatalogProgress()
+        cursor, count, state, error = row
+        if (not isinstance(cursor, int) or cursor < 0 or not isinstance(count, int) or count < 0
+                or state not in ("reading", "failed", "exhausted_unverified")
+                or (state == "failed" and error not in (
+                    "source_error", "integrity_error", "interrupted"
+                )) or (state != "failed" and error is not None)):
+            raise ValueError("corrupt catalog progress")
+        return CatalogProgress(cursor, count, state, error)
+
+    def save_catalog_batch(
+        self, *, account: str, snapshot: str, category: str,
+        entries: list[ContactIndex] | list[ConversationIndex], expected_cursor: int,
+        next_cursor: int, source_exhausted: bool = False,
+    ) -> CatalogProgress:
+        """Atomically save a category page and checkpoint; source end is not completeness."""
+        Scope(account, "catalog", snapshot).validate()
+        if category not in ("contacts", "conversations"):
+            raise ValueError("invalid catalog category")
+        if (not isinstance(expected_cursor, int) or isinstance(expected_cursor, bool)
+                or not isinstance(next_cursor, int) or isinstance(next_cursor, bool)
+                or expected_cursor < 0 or next_cursor <= expected_cursor
+                or not isinstance(source_exhausted, bool)):
+            raise ValueError("invalid catalog cursor or status")
+        if not isinstance(entries, list) or len(entries) > 500:
+            raise ValueError("invalid catalog batch")
+        table, column, model, field = (
+            ("catalog_contacts", "username", ContactIndex, "username")
+            if category == "contacts" else
+            ("catalog_conversations", "conversation", ConversationIndex, "conversation_id")
+        )
+        prepared = []
+        seen = set()
+        for entry in entries:
+            if not isinstance(entry, model) or (entry.account_id, entry.snapshot_id) != (
+                account, snapshot
+            ):
+                raise ValueError("catalog entry scope mismatch")
+            identifier = getattr(entry, field)
+            if identifier in seen:
+                raise ValueError("duplicate catalog ID in batch")
+            seen.add(identifier)
+            prepared.append((account, snapshot, identifier, json.dumps(
+                entry.model_dump(), ensure_ascii=False, sort_keys=True
+            )))
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self.catalog_state(account=account, snapshot=snapshot, category=category)
+            actual = self._conn.execute(
+                f"SELECT count(*) FROM {table} WHERE account=? AND snapshot=?", (account, snapshot)
+            ).fetchone()[0]
+            if (current.cursor != expected_cursor or current.state == "exhausted_unverified"
+                    or actual != current.item_count):
+                raise ValueError("stale cursor or inconsistent catalog state")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO catalog_accounts(account,snapshot) VALUES (?,?)",
+                (account, snapshot),
+            )
+            self._conn.executemany(
+                f"INSERT INTO {table}(account,snapshot,{column},data) VALUES (?,?,?,?)", prepared,
+            )
+            state = "exhausted_unverified" if source_exhausted else "reading"
+            self._conn.execute(
+                "INSERT INTO catalog_progress(account,snapshot,category,cursor,item_count,state) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT(account,snapshot,category) DO UPDATE SET "
+                "cursor=excluded.cursor,item_count=excluded.item_count,state=excluded.state,"
+                "error_code=NULL",
+                (account, snapshot, category, next_cursor,
+                 current.item_count + len(prepared), state),
+            )
+            self._conn.execute("COMMIT")
+        except sqlite3.IntegrityError as exc:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise ValueError("duplicate catalog ID in scope") from exc
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        return self.catalog_state(account=account, snapshot=snapshot, category=category)
+
+    def mark_catalog_failure(
+        self, *, account: str, snapshot: str, category: str, expected_cursor: int, error_code: str,
+    ) -> CatalogProgress:
+        """Record a bounded, content-free error without advancing a checkpoint."""
+        Scope(account, "catalog", snapshot).validate()
+        if (category not in ("contacts", "conversations")
+                or error_code not in ("source_error", "integrity_error", "interrupted")
+                or not isinstance(expected_cursor, int) or isinstance(expected_cursor, bool)
+                or expected_cursor < 0):
+            raise ValueError("invalid catalog failure")
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self.catalog_state(account=account, snapshot=snapshot, category=category)
+            table = "catalog_contacts" if category == "contacts" else "catalog_conversations"
+            actual = self._conn.execute(
+                f"SELECT count(*) FROM {table} WHERE account=? AND snapshot=?", (account, snapshot)
+            ).fetchone()[0]
+            if (current.cursor != expected_cursor or current.state == "exhausted_unverified"
+                    or actual != current.item_count):
+                raise ValueError("stale cursor or inconsistent catalog state")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO catalog_accounts(account,snapshot) VALUES (?,?)",
+                (account, snapshot),
+            )
+            self._conn.execute(
+                "INSERT INTO catalog_progress(account,snapshot,category,cursor,item_count,state,"
+                "error_code) VALUES (?,?,?,?,?,'failed',?) "
+                "ON CONFLICT(account,snapshot,category) DO UPDATE SET "
+                "state='failed',error_code=excluded.error_code",
+                (account, snapshot, category, current.cursor, current.item_count, error_code),
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        return self.catalog_state(account=account, snapshot=snapshot, category=category)
+
     def remove_catalog(self, *, account: str, snapshot: str) -> tuple[int, int]:
         """Remove an account/snapshot index only; message caches are separate."""
         Scope(account, "catalog", snapshot).validate()
         try:
             self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute(
+                "DELETE FROM catalog_progress WHERE account=? AND snapshot=?", (account, snapshot)
+            )
             contacts = self._conn.execute(
                 "DELETE FROM catalog_contacts WHERE account=? AND snapshot=?", (account, snapshot)
             ).rowcount

@@ -133,3 +133,75 @@ def test_index_cleanup_is_scoped_and_keeps_message_cache(cache):
     assert cache.list_accounts() == [("account-b", HASH)]
     assert len(cache.read_catalog(account="account-b", snapshot=HASH, category="contacts")) == 1
     assert len(cache.read_messages(scope)) == 1
+
+
+def test_catalog_progress_failure_resume_and_empty_is_not_verified(cache):
+    args = {"account": "account-a", "snapshot": HASH, "category": "contacts"}
+    assert cache.catalog_state(**args).state == "not_started"
+    assert cache.catalog_state(**args).coverage == "unverified"
+    first = cache.save_catalog_batch(**args, entries=[contact()], expected_cursor=0, next_cursor=10)
+    assert (first.state, first.cursor, first.item_count) == ("reading", 10, 1)
+    failed = cache.mark_catalog_failure(**args, expected_cursor=10, error_code="source_error")
+    assert (failed.state, failed.cursor, failed.error_code) == ("failed", 10, "source_error")
+    resumed = cache.save_catalog_batch(**args, entries=[contact(username="second")],
+                                       expected_cursor=10, next_cursor=20, source_exhausted=True)
+    assert (resumed.state, resumed.item_count, resumed.error_code) == (
+        "exhausted_unverified", 2, None
+    )
+    assert resumed.coverage == "unverified"
+    with pytest.raises(ValueError, match="stale"):
+        cache.save_catalog_batch(**args, entries=[], expected_cursor=20, next_cursor=21)
+    empty_args = {"account": "account-a", "snapshot": HASH, "category": "conversations"}
+    empty = cache.save_catalog_batch(**empty_args, entries=[], expected_cursor=0, next_cursor=1,
+                                     source_exhausted=True)
+    assert empty.item_count == 0 and empty.state == "exhausted_unverified"
+    assert empty.coverage == "unverified"
+
+
+def test_catalog_page_conflict_rolls_back_checkpoint_and_new_rows(cache):
+    args = {"account": "account-a", "snapshot": HASH, "category": "contacts"}
+    cache.save_catalog_batch(**args, entries=[contact()], expected_cursor=0, next_cursor=1)
+    with pytest.raises(ValueError, match="duplicate"):
+        cache.save_catalog_batch(**args, entries=[contact(username="new"), contact()],
+                                 expected_cursor=1, next_cursor=2)
+    assert cache.catalog_state(**args).cursor == 1
+    assert len(cache.read_catalog(account="account-a", snapshot=HASH, category="contacts")) == 1
+    with pytest.raises(ValueError, match="paged import"):
+        cache.save_catalog(account="account-a", snapshot=HASH,
+                           contacts=[contact(username="third")], conversations=[])
+
+
+def test_catalog_progress_refuses_untracked_rows_and_error_detail(cache):
+    args = {"account": "account-a", "snapshot": HASH, "category": "contacts"}
+    cache.save_catalog(account="account-a", snapshot=HASH, contacts=[contact()], conversations=[])
+    with pytest.raises(ValueError, match="inconsistent"):
+        cache.save_catalog_batch(**args, entries=[], expected_cursor=0, next_cursor=1)
+    with pytest.raises(ValueError, match="inconsistent"):
+        cache.mark_catalog_failure(**args, expected_cursor=0, error_code="source_error")
+    with pytest.raises(ValueError, match="invalid"):
+        cache.mark_catalog_failure(**args, expected_cursor=0, error_code="sensitive details")
+    assert cache.catalog_state(**args).state == "not_started"
+
+
+def test_catalog_cleanup_removes_progress_and_preserves_other_categories(cache):
+    contacts = {"account": "account-a", "snapshot": HASH, "category": "contacts"}
+    cache.save_catalog_batch(**contacts, entries=[contact()], expected_cursor=0, next_cursor=1)
+    assert cache.remove_catalog(account="account-a", snapshot=HASH) == (1, 0)
+    assert cache.catalog_state(**contacts).state == "not_started"
+
+
+def test_catalog_progress_survives_reopen(tmp_path, monkeypatch):
+    monkeypatch.setattr(message_cache, "_PROJECT_ROOT", tmp_path)
+    args = {"account": "account-a", "snapshot": HASH, "category": "contacts"}
+    store = message_cache.open_private_cache()
+    store.save_catalog_batch(**args, entries=[contact()], expected_cursor=0, next_cursor=2)
+    store.mark_catalog_failure(**args, expected_cursor=2, error_code="interrupted")
+    store.close()
+    reopened = message_cache.open_private_cache()
+    try:
+        assert reopened.catalog_state(**args).state == "failed"
+        recovered = reopened.save_catalog_batch(**args, entries=[contact(username="next")],
+                                                expected_cursor=2, next_cursor=3)
+        assert recovered.item_count == 2 and recovered.error_code is None
+    finally:
+        reopened.close()
