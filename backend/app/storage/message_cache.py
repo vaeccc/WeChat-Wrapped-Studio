@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.adapters.wechat_data_analysis.schema import NormalizedMessage
+from app.storage.catalog_models import ContactIndex, ConversationIndex
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _CACHE_NAME = "wrapped-cache.sqlite3"
@@ -96,10 +97,152 @@ class MessageCache:
               FOREIGN KEY(account, conversation, snapshot)
                 REFERENCES cache_scopes(account, conversation, snapshot)
             );
+            CREATE TABLE IF NOT EXISTS catalog_accounts (
+              account TEXT NOT NULL, snapshot TEXT NOT NULL,
+              PRIMARY KEY(account, snapshot)
+            );
+            CREATE TABLE IF NOT EXISTS catalog_contacts (
+              account TEXT NOT NULL, snapshot TEXT NOT NULL, username TEXT NOT NULL,
+              data TEXT NOT NULL, PRIMARY KEY(account, snapshot, username),
+              FOREIGN KEY(account, snapshot) REFERENCES catalog_accounts(account, snapshot)
+            );
+            CREATE TABLE IF NOT EXISTS catalog_conversations (
+              account TEXT NOT NULL, snapshot TEXT NOT NULL, conversation TEXT NOT NULL,
+              data TEXT NOT NULL, PRIMARY KEY(account, snapshot, conversation),
+              FOREIGN KEY(account, snapshot) REFERENCES catalog_accounts(account, snapshot)
+            );
         """)
 
     def close(self) -> None:
         self._conn.close()
+
+    def save_catalog(
+        self, *, account: str, snapshot: str, contacts: list[ContactIndex],
+        conversations: list[ConversationIndex],
+    ) -> None:
+        """Persist a scoped index batch; inconsistent repeats abort the entire batch."""
+        Scope(account, "catalog", snapshot).validate()
+        if not isinstance(contacts, list) or not isinstance(conversations, list):
+            raise ValueError("invalid catalog batch")
+        if len(contacts) + len(conversations) > 500:
+            raise ValueError("catalog batch exceeds 500 entries")
+        prepared: list[tuple[str, str, str]] = []
+        for entries, model, table, field in (
+            (contacts, ContactIndex, "catalog_contacts", "username"),
+            (conversations, ConversationIndex, "catalog_conversations", "conversation_id"),
+        ):
+            seen = set()
+            for entry in entries:
+                if not isinstance(entry, model) or (entry.account_id, entry.snapshot_id) != (
+                    account, snapshot
+                ):
+                    raise ValueError("catalog entry scope mismatch")
+                identifier = getattr(entry, field)
+                if identifier in seen:
+                    raise ValueError("duplicate catalog ID in batch")
+                seen.add(identifier)
+                prepared.append((table, identifier, json.dumps(
+                    entry.model_dump(), ensure_ascii=False, sort_keys=True
+                )))
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO catalog_accounts(account,snapshot) VALUES (?,?)",
+                (account, snapshot),
+            )
+            for table, identifier, payload in prepared:
+                # Table and identifier column are fixed internal literals.
+                column = "username" if table == "catalog_contacts" else "conversation"
+                existing = self._conn.execute(
+                    f"SELECT data FROM {table} WHERE account=? AND snapshot=? AND {column}=?",
+                    (account, snapshot, identifier),
+                ).fetchone()
+                if existing is not None and existing[0] != payload:
+                    raise ValueError("conflicting catalog entry")
+                if existing is None:
+                    self._conn.execute(
+                        f"INSERT INTO {table}(account,snapshot,{column},data) VALUES (?,?,?,?)",
+                        (account, snapshot, identifier, payload),
+                    )
+            self._conn.execute("COMMIT")
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def list_accounts(self) -> list[tuple[str, str]]:
+        """Return locally indexed account/snapshot pairs, never infer source availability."""
+        return self._conn.execute(
+            "SELECT account,snapshot FROM catalog_accounts ORDER BY account,snapshot"
+        ).fetchall()
+
+    def remove_catalog(self, *, account: str, snapshot: str) -> tuple[int, int]:
+        """Remove an account/snapshot index only; message caches are separate."""
+        Scope(account, "catalog", snapshot).validate()
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            contacts = self._conn.execute(
+                "DELETE FROM catalog_contacts WHERE account=? AND snapshot=?", (account, snapshot)
+            ).rowcount
+            conversations = self._conn.execute(
+                "DELETE FROM catalog_conversations WHERE account=? AND snapshot=?",
+                (account, snapshot),
+            ).rowcount
+            self._conn.execute(
+                "DELETE FROM catalog_accounts WHERE account=? AND snapshot=?", (account, snapshot)
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        return contacts, conversations
+
+    def read_catalog(
+        self, *, account: str, snapshot: str, category: str, after_id: str = "", limit: int = 500,
+        keyword: str = "", kind: str | None = None,
+    ) -> list[ContactIndex | ConversationIndex]:
+        Scope(account, "catalog", snapshot).validate()
+        if (not isinstance(category, str) or category not in {"contacts", "conversations"}
+                or not isinstance(after_id, str)
+                or not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 500
+                or not isinstance(keyword, str)
+                or (kind is not None and not isinstance(kind, str))
+                or kind not in {None, "friend", "group", "enterprise_friend", "enterprise_group",
+                                "unknown"}):
+            raise ValueError("invalid catalog page")
+        table, column, model, field = (
+            ("catalog_contacts", "username", ContactIndex, "username")
+            if category == "contacts" else
+            ("catalog_conversations", "conversation", ConversationIndex, "conversation_id")
+        )
+        cursor = self._conn.execute(
+            f"SELECT {column},data FROM {table} WHERE account=? AND snapshot=? AND {column}>? "
+            f"ORDER BY {column}", (account, snapshot, after_id),
+        )
+        result = []
+        folded = keyword.casefold()
+        while rows := cursor.fetchmany(500):
+            for identifier, payload in rows:
+                try:
+                    entry = model.model_validate_json(payload)
+                    if (entry.account_id, entry.snapshot_id, getattr(entry, field)) != (
+                        account, snapshot, identifier
+                    ):
+                        raise ValueError("scope mismatch")
+                except ValueError:
+                    raise ValueError("corrupt catalog entry") from None
+                searchable = ([entry.username, entry.nickname, entry.remark]
+                              if isinstance(entry, ContactIndex)
+                              else [entry.conversation_id, entry.title])
+                if kind is not None and entry.kind != kind:
+                    continue
+                if folded and not any(folded in (text or "").casefold() for text in searchable):
+                    continue
+                result.append(entry)
+                if len(result) == limit:
+                    return result
+        return result
 
     def state(self, scope: Scope) -> CacheState:
         scope.validate()
