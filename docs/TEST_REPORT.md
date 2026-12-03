@@ -26,3 +26,7 @@ pytest 34 项通过，Ruff 通过。新增模拟测试覆盖消息字段缺失�
 实际副本的 SQLite 结构、单表分页、断点和哈希检查见 [READ_ONLY_VALIDATION_REPORT.md](READ_ONLY_VALIDATION_REPORT.md)。自动化测试使用人工合成的 SQLite 数据库，验证单表分页、同时间不同消息、断点 scope/hash/计数错误、缺失或重复 ID、错误时间、空表和 query_only 写入拒绝；模拟测试不能替代真实字段及跨分片验收。
 
 本阶段 pytest 47 项通过，Ruff、ESLint、Prettier 和前端构建通过；pytest 有一条测试客户端依赖弃用警告。清理副本的递归删除命令被自动审批策略阻止，副本尚在本地忽略目录，不能宣称已清理。
+
+## 跨分库候选审计增量
+
+使用合成 SQLite 数据测试跨分库相同 ID、不同会话隔离、冲突、空 ID 和异常 schema。另对原有真实独立副本执行候选审计，详细范围及无法证明的内容见只读验证报告；副本文件扫描前后哈希一致。该工具未与正式应用或上游数据源连接。pytest 52 项通过，Ruff、ESLint、Prettier 和前端构建通过；测试客户端仍有一条依赖弃用警告。

@@ -15,7 +15,8 @@ __pycache__/
 *.shm
 data/
 cache/
-reports/
+reports/*
+!reports/AUTO_DEVELOPMENT_PROGRESS.md
 logs/
 output/
 tmp/

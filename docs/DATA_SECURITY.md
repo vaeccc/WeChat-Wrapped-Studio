@@ -30,3 +30,5 @@
 公开源码 `chat_helpers.py:_resolve_account_dir` 调用 `chat_accounts.py:resolve_chat_account_context`，后者在存在 source 信息时调用 `_maybe_write_source_info`；满足条件时创建账号目录或写入 `_source.json`。`account_info` 直接调用该解析函数，联系人、会话、消息、daily_counts 经 `_resolve_account_dir` 调用。故所有八条重点接口按项目禁止写入原项目文件的要求列为 D；这是源码中存在条件写入路径，并非声称每次请求都会写入。源码与二进制一致性仍未证明，均未实际调用。
 
 Stage 1D 仅对经用户暂停上游后的 SQLite 文件进行文件级读取和副本研究，不通过 SQLite 打开源文件。副本上的只读验证、哈希范围和限制见 [READ_ONLY_VALIDATION_REPORT.md](READ_ONLY_VALIDATION_REPORT.md)。这些检查未覆盖上游整个目录的系统级文件访问，也不能证明所有账号和数据的绝对完整性。
+
+追加的跨分库重复研究仅接受调用方提供的连接，不发现或打开源路径；临时比较索引使用内存 SQLite 且设置 `temp_store=MEMORY`，只返回汇总计数。调用方仍须证明连接属于同一账号的冻结副本；`server_id` 相同仅是候选而非可自动去重的依据。
