@@ -37,6 +37,12 @@ class CacheState:
     message_count: int
     source_exhausted: bool
     coverage: str = "unverified"
+    state: str = "not_started"
+    observed_min_timestamp: int | None = None
+    observed_max_timestamp: int | None = None
+    unknown_timestamps: int | None = None
+    error_code: str | None = None
+    preexisting_untracked: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,14 @@ class MessageCache:
               account TEXT NOT NULL, conversation TEXT NOT NULL, snapshot TEXT NOT NULL,
               message_id TEXT NOT NULL, message_json TEXT NOT NULL,
               PRIMARY KEY(account, conversation, snapshot, message_id),
+              FOREIGN KEY(account, conversation, snapshot)
+                REFERENCES cache_scopes(account, conversation, snapshot)
+            );
+            CREATE TABLE IF NOT EXISTS message_coverage (
+              account TEXT NOT NULL, conversation TEXT NOT NULL, snapshot TEXT NOT NULL,
+              observed_min INTEGER, observed_max INTEGER, unknown_times INTEGER NOT NULL DEFAULT 0,
+              error_code TEXT, preexisting_untracked INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY(account, conversation, snapshot),
               FOREIGN KEY(account, conversation, snapshot)
                 REFERENCES cache_scopes(account, conversation, snapshot)
             );
@@ -399,11 +413,37 @@ class MessageCache:
     def state(self, scope: Scope) -> CacheState:
         scope.validate()
         row = self._conn.execute(
-            "SELECT cursor, message_count, source_exhausted FROM cache_scopes "
-            "WHERE account=? AND conversation=? AND snapshot=?",
+            "SELECT s.cursor,s.message_count,s.source_exhausted,c.observed_min,c.observed_max,"
+            "c.unknown_times,c.error_code,c.preexisting_untracked "
+            "FROM cache_scopes s LEFT JOIN message_coverage c "
+            "ON s.account=c.account AND s.conversation=c.conversation AND s.snapshot=c.snapshot "
+            "WHERE s.account=? AND s.conversation=? AND s.snapshot=?",
             (scope.account, scope.conversation, scope.snapshot),
         ).fetchone()
-        return CacheState(row[0], row[1], bool(row[2])) if row else CacheState(0, 0, False)
+        if not row:
+            return CacheState(0, 0, False)
+        cursor, count, exhausted, minimum, maximum, unknown, error, untracked = row
+        invalid_time = (
+            (minimum is None) != (maximum is None)
+            or (minimum is not None and (not isinstance(minimum, int) or minimum <= 0))
+            or (maximum is not None and (not isinstance(maximum, int) or maximum <= 0))
+        )
+        if (not isinstance(cursor, int) or cursor < 0 or not isinstance(count, int) or count < 0
+                or exhausted not in (0, 1) or untracked not in (None, 0, 1) or invalid_time
+                or (minimum is not None and maximum is not None and minimum > maximum)
+                or (unknown is not None and (not isinstance(unknown, int)
+                                             or unknown < 0 or unknown > count))
+                or error not in (None, "source_error", "integrity_error", "interrupted")
+                or (error is not None and exhausted)):
+            raise ValueError("corrupt message coverage")
+        has_untracked = bool(untracked) if untracked is not None else count > 0
+        status = "failed" if error else "exhausted_unverified" if exhausted else "reading"
+        return CacheState(
+            cursor=cursor, message_count=count, source_exhausted=bool(exhausted), state=status,
+            observed_min_timestamp=minimum, observed_max_timestamp=maximum,
+            unknown_timestamps=None if has_untracked else unknown,
+            error_code=error, preexisting_untracked=has_untracked,
+        )
 
     def read_messages(
         self, scope: Scope, *, after_id: str = "", limit: int = 500,
@@ -443,6 +483,10 @@ class MessageCache:
                 keys,
             ).rowcount
             self._conn.execute(
+                "DELETE FROM message_coverage WHERE account=? AND conversation=? AND snapshot=?",
+                keys,
+            )
+            self._conn.execute(
                 "DELETE FROM cache_scopes WHERE account=? AND conversation=? AND snapshot=?", keys
             )
             self._conn.execute("COMMIT")
@@ -468,6 +512,8 @@ class MessageCache:
             raise ValueError("batch exceeds 500 messages")
         prepared = []
         ids = set()
+        observed_times = []
+        unknown_times = 0
         for item in messages:
             if not isinstance(item, NormalizedMessage):
                 raise ValueError("invalid message")
@@ -478,6 +524,10 @@ class MessageCache:
             if not item.message_id or item.message_id in ids:
                 raise ValueError("missing or duplicate message ID")
             ids.add(item.message_id)
+            if item.timestamp is None or item.timestamp <= 0:
+                unknown_times += 1
+            else:
+                observed_times.append(item.timestamp)
             prepared.append((scope.account, scope.conversation, scope.snapshot, item.message_id,
                              json.dumps(item.model_dump(), ensure_ascii=False, sort_keys=True)))
         try:
@@ -494,6 +544,22 @@ class MessageCache:
                 "VALUES (?,?,?,?,?)", prepared,
             )
             self._conn.execute(
+                "INSERT INTO message_coverage(account,conversation,snapshot,observed_min,"
+                "observed_max,unknown_times,preexisting_untracked) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(account,conversation,snapshot) DO UPDATE SET "
+                "observed_min=CASE WHEN excluded.observed_min IS NULL THEN observed_min "
+                "WHEN observed_min IS NULL OR excluded.observed_min<observed_min "
+                "THEN excluded.observed_min ELSE observed_min END, "
+                "observed_max=CASE WHEN excluded.observed_max IS NULL THEN observed_max "
+                "WHEN observed_max IS NULL OR excluded.observed_max>observed_max "
+                "THEN excluded.observed_max ELSE observed_max END, "
+                "unknown_times=unknown_times+excluded.unknown_times,error_code=NULL",
+                (scope.account, scope.conversation, scope.snapshot,
+                 min(observed_times, default=None), max(observed_times, default=None),
+                 unknown_times,
+                 int(current.preexisting_untracked)),
+            )
+            self._conn.execute(
                 "UPDATE cache_scopes SET cursor=?, message_count=message_count+?, "
                 "source_exhausted=? "
                 "WHERE account=? AND conversation=? AND snapshot=?",
@@ -504,6 +570,40 @@ class MessageCache:
         except sqlite3.IntegrityError as exc:
             self._conn.execute("ROLLBACK")
             raise ValueError("duplicate message ID in scope") from exc
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        return self.state(scope)
+
+    def mark_message_failure(
+        self, scope: Scope, *, expected_cursor: int, error_code: str,
+    ) -> CacheState:
+        """Store a bounded error without advancing the message checkpoint."""
+        scope.validate()
+        if (not isinstance(expected_cursor, int) or isinstance(expected_cursor, bool)
+                or expected_cursor < 0 or error_code not in (
+                    "source_error", "integrity_error", "interrupted"
+                )):
+            raise ValueError("invalid message failure")
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self.state(scope)
+            if current.cursor != expected_cursor or current.source_exhausted:
+                raise ValueError("stale cursor or scope already exhausted")
+            keys = (scope.account, scope.conversation, scope.snapshot)
+            self._conn.execute(
+                "INSERT OR IGNORE INTO cache_scopes(account,conversation,snapshot) VALUES (?,?,?)",
+                keys,
+            )
+            self._conn.execute(
+                "INSERT INTO message_coverage(account,conversation,snapshot,error_code,"
+                "preexisting_untracked) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(account,conversation,snapshot) DO UPDATE SET "
+                "error_code=excluded.error_code",
+                (*keys, error_code, int(current.preexisting_untracked)),
+            )
+            self._conn.execute("COMMIT")
         except Exception:
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK")

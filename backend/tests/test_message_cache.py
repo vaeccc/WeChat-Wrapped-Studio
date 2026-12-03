@@ -169,3 +169,52 @@ def test_rejects_external_database_before_creating_schema(tmp_path, monkeypatch)
         assert conn.execute("SELECT name FROM sqlite_master").fetchall() == [("sentinel",)]
     finally:
         conn.close()
+
+
+def test_message_coverage_failure_resume_and_unknown_timestamps(cache):
+    scope = Scope("account-a", "conversation-a", HASH)
+    assert cache.state(scope).state == "not_started"
+    first = message("first").model_copy(update={"timestamp": 300})
+    missing = message("missing").model_copy(update={"timestamp": None})
+    state = cache.save_batch(scope, [first, missing], expected_cursor=0, next_cursor=2)
+    assert (state.observed_min_timestamp, state.observed_max_timestamp) == (300, 300)
+    assert state.unknown_timestamps == 1 and state.coverage == "unverified"
+    failed = cache.mark_message_failure(scope, expected_cursor=2, error_code="interrupted")
+    assert failed.state == "failed" and failed.error_code == "interrupted"
+    assert failed.cursor == 2 and failed.message_count == 2
+    earlier = message("earlier").model_copy(update={"timestamp": 100})
+    later = message("later").model_copy(update={"timestamp": 400})
+    done = cache.save_batch(scope, [earlier, later], expected_cursor=2, next_cursor=4,
+                            source_exhausted=True)
+    assert (done.observed_min_timestamp, done.observed_max_timestamp) == (100, 400)
+    assert done.unknown_timestamps == 1 and done.error_code is None
+    assert done.state == "exhausted_unverified" and done.coverage == "unverified"
+
+
+def test_legacy_coverage_never_treats_old_rows_as_known(cache):
+    scope = Scope("account-a", "conversation-a", HASH)
+    cache.save_batch(scope, [message("old")], expected_cursor=0, next_cursor=1)
+    cache._conn.execute("DELETE FROM message_coverage")  # Simulate a pre-upgrade cache.
+    prior = cache.state(scope)
+    assert prior.preexisting_untracked and prior.unknown_timestamps is None
+    current = cache.save_batch(scope, [message("new")], expected_cursor=1, next_cursor=2)
+    assert current.preexisting_untracked and current.unknown_timestamps is None
+    assert current.coverage == "unverified"
+
+
+def test_message_failure_rejects_unbounded_details_and_stale_cursor(cache):
+    scope = Scope("account-a", "conversation-a", HASH)
+    with pytest.raises(ValueError, match="invalid"):
+        cache.mark_message_failure(scope, expected_cursor=0, error_code="private text")
+    cache.save_batch(scope, [message("id")], expected_cursor=0, next_cursor=1)
+    with pytest.raises(ValueError, match="stale"):
+        cache.mark_message_failure(scope, expected_cursor=0, error_code="source_error")
+    assert cache.state(scope).state == "reading"
+
+
+def test_corrupt_message_coverage_fails_closed(cache):
+    scope = Scope("account-a", "conversation-a", HASH)
+    cache.save_batch(scope, [message("id")], expected_cursor=0, next_cursor=1)
+    cache._conn.execute("UPDATE message_coverage SET unknown_times=2")
+    with pytest.raises(ValueError, match="corrupt"):
+        cache.state(scope)
