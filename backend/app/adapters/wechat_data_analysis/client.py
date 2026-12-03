@@ -4,6 +4,12 @@ from urllib.parse import urlsplit
 import httpx
 
 DIAGNOSTIC_PATHS = frozenset({"/api/health", "/openapi.json"})
+# Classification is conservative and scoped to the inspected public 2.10.0
+# source. The installed executable has not been matched to that source.
+AUDIT_CLASSES = {
+    "/api/chat/accounts": "D",
+    "/api/chat/sessions": "D",
+}
 EXPECTED = {
     "/api/chat/accounts": (),
     "/api/chat/account_info": ("account",),
@@ -54,7 +60,8 @@ class UpstreamClient:
             names = {p.get("name") for p in (operation or {}).get("parameters", [])}
             missing = sorted(set(required) - names)
             endpoints.append({"path": path, "present": operation is not None,
-                              "missing_parameters": missing, "enabled": False})
+                              "missing_parameters": missing, "enabled": False,
+                              "audit_class": AUDIT_CLASSES.get(path, "C")})
         return {"healthy": health.get("status") in ("healthy", "ok"), "version": version,
                 "compatibility": "未验证：需要源码与发行版本匹配的副作用审计",
                 "endpoints": endpoints}

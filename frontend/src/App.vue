@@ -5,6 +5,7 @@ type Endpoint = {
   present: boolean;
   missing_parameters: string[];
   enabled: boolean;
+  audit_class: string;
 };
 type Result = {
   healthy: boolean;
@@ -139,7 +140,7 @@ async function diagnose() {
                     ? "缺少 " + entry.missing_parameters.join(", ")
                     : "参数存在"
                 }}
-                · 未启用</span
+                · 审计 {{ entry.audit_class }} · 未启用</span
               >
             </div>
           </div>

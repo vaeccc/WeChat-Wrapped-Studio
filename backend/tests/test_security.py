@@ -1,7 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from app.adapters.wechat_data_analysis.client import UpstreamClient, validate_url
+from app.adapters.wechat_data_analysis.client import EXPECTED, UpstreamClient, validate_url
 from app.main import app
 
 
@@ -23,6 +23,14 @@ def test_blocked_endpoint():
         asyncio.run(UpstreamClient("http://127.0.0.1:10392").get("/api/chat/accounts"))
 
 
+@pytest.mark.parametrize("path", list(EXPECTED) + ["/api/chat/realtime/sync", "/api/chat/exports"])
+def test_all_data_endpoints_are_blocked(path):
+    import asyncio
+
+    with pytest.raises(PermissionError):
+        asyncio.run(UpstreamClient("http://127.0.0.1:10392").get(path))
+
+
 def test_dns_rebinding_host():
     with TestClient(app, base_url="http://127.0.0.1:18765") as client:
         assert client.get("/api/health", headers={"host": "evil.test"}).status_code == 403
@@ -39,3 +47,6 @@ def test_diagnostic_offline(monkeypatch):
         result = client.get("/api/sources/diagnose").json()
     assert result["healthy"] and result["version"] == "test"
     assert all(not e["enabled"] and not e["present"] for e in result["endpoints"])
+    classes = {item["path"]: item["audit_class"] for item in result["endpoints"]}
+    assert classes["/api/chat/accounts"] == classes["/api/chat/sessions"] == "D"
+    assert "A" not in classes.values()
