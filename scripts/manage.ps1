@@ -27,6 +27,18 @@ if ($Action -eq 'start') {
         }
         if (!$ok) { throw 'Startup failed. Run stop.bat and inspect .runtime logs.' }
         Write-Host 'Running: http://127.0.0.1:15173'
+        $browserCandidates = @(
+            (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+            (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe')
+        )
+        $browser = $browserCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        if ($browser) {
+            try { Start-Process -FilePath $browser -ArgumentList 'http://127.0.0.1:15173' | Out-Null }
+            catch { Write-Warning 'Could not open the browser; open the URL shown above.' }
+        } else { Write-Warning 'Chrome or Edge was not found; open the URL shown above.' }
     } catch {
         if (!(Test-Path -LiteralPath $record)) { $started | ForEach-Object { if (!$_.HasExited) { Stop-Process -Id $_.Id } } }
         throw
