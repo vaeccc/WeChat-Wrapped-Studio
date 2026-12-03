@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import secrets
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -23,6 +24,8 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
+
+_ACTIVE_PLAN: ContextVar[str | None] = ContextVar("annual_analysis_active_plan", default=None)
 
 
 class _StrictModel(BaseModel):
@@ -355,6 +358,16 @@ def run_analysis(
         raise PermissionError("explicit approval for this input and destination is required")
     if getattr(provider, "destination_id", None) != provider_id:
         raise PermissionError("provider destination does not match approval")
+    if getattr(provider, "approved_plan_digest", plan.digest) != plan.digest:
+        raise PermissionError("provider plan does not match approval")
+    token = _ACTIVE_PLAN.set(plan.digest)
+    try:
+        return _run_approved(scope, provider, chunks, references, fan_in)
+    finally:
+        _ACTIVE_PLAN.reset(token)
+
+
+def _run_approved(scope, provider, chunks, references, fan_in) -> AnalysisResult:
     outputs = []
     for chunk in chunks:
         allowed = {item["reference"] for item in chunk}
