@@ -30,3 +30,5 @@ npm run format:check
 ```
 
 后端只允许 GET 上游健康和 OpenAPI；不允许重定向、代理、远程地址或其他路径。健康检查是诊断例外：上游该接口没有 `source` 参数且源码会写调试日志；OpenAPI 也没有 `source`。任何微信数据接口都未启用。参见[安全审计](docs/DATA_SECURITY.md)、[接口记录](docs/API_INTEGRATION.md)和[测试报告](docs/TEST_REPORT.md)。切勿将真实微信数据放入仓库或提交到 Git。
+
+离线消息模型仅用于基于模拟响应的开发验证；它尚未接入真实数据、分页、统计或报告流程。
