@@ -5,6 +5,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
+from app.adapters.local_snapshot.cache import read_cached_report
 from app.adapters.local_snapshot.reader import load_real_snapshot, report_for_scope
 from app.adapters.wechat_data_analysis.client import UpstreamClient
 
@@ -50,6 +51,14 @@ def local_real_report(
     """Read an existing frozen snapshot locally and return aggregate report data only."""
     root = _PROJECT_ROOT / ".runtime" / "stage1d-private"
     try:
+        cached = read_cached_report(
+            _PROJECT_ROOT / ".runtime" / "stage1e-real-report-cache.json",
+            kind=kind,
+            conversation_id=conversation_id,
+            source_root=root,
+        )
+        if cached is not None:
+            return cached
         snapshot = load_real_snapshot(str(root), year)
         return report_for_scope(snapshot, kind=kind, conversation_id=conversation_id)
     except ValueError as exc:

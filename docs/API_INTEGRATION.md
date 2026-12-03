@@ -12,8 +12,8 @@ Stage 1D 新增的 `research/snapshot_paging.py` 是仅供独立快照研究的�
 
 ## 本地冻结副本报告入口
 
-新增 `GET /api/local-data/real-report?year=2025&kind=all|person|group`。该路径只访问项目内既存 `.runtime/stage1d-private` 副本，不调用 WeChatDataAnalysis 或其他外部 API，不触发同步。账号由 `session.db` 哈希匿名标识；消息表必须由该副本 `SessionTable.username` 的既有摘要命名规则精确关联，无法关联的表排除。
+新增 `GET /api/local-data/real-report?year=2025&kind=all|person|group`。该路径只访问项目内既存 `.runtime/stage1d-private` 副本，不调用 WeChatDataAnalysis 或其他外部 API，不触发同步。账号由 `session.db` 哈希匿名标识。消息表先按该副本 `SessionTable.username` 的摘要关联；Stage 1E 还允许在同一消息分库内，以 `Name2Id.user_name` 且 `is_session=1` 唯一匹配表名摘要。该增量关系已在 62 张原未关联表上逐表核对。
 
-适配器使用 SQLite `mode=ro&immutable=1`、`PRAGMA query_only=ON` 和现有 `SnapshotPager` 的 rowid 连续页能力，每页最多 500 行。读取后检查副本 SHA-256 是否稳定；不写缓存或消息正文，只返回月/日/小时/星期/会话计数和明确的覆盖状态。多分库相同会话的记录保留，不按 `local_id` 或 `server_id` 自动去重。报告范围仅支持 2025；类型映射和发送方向明确为未验证，因此不展示对应推断。
+适配器使用 SQLite `mode=ro&immutable=1`、`PRAGMA query_only=ON` 和现有 `SnapshotPager` 的 rowid 连续页能力，每页最多 500 行。读取后检查副本 SHA-256 是否稳定；不写消息正文缓存，只返回月/日/小时/星期/会话计数和明确的覆盖状态。Stage 1E 使用 Git 忽略的本机报告聚合缓存来避免重读未变化分库。多分库相同会话的记录保留，不按 `local_id` 或 `server_id` 自动去重。报告范围仅支持 2025；类型映射和发送方向明确为未验证，因此不展示对应推断。
 
-真实报告当前只是冻结副本上的部分范围试运行，不能声称账号完整历史或完整年度覆盖。前端的 DEMO 与本地真实来源独立选择；切换真实数据只请求本地后端聚合接口。运行结果摘要和数据覆盖信息仅留在被 Git 忽略的 `.runtime`，不得提交真实账号、消息或真实报告统计。
+真实报告当前只是冻结副本上的部分范围试运行，不能声称账号完整历史或完整年度覆盖。前端的 DEMO 与本地真实来源独立选择；切换真实数据只请求本地后端聚合接口。为避免重复解析已经核对的 835 张表，Stage 1E 的本机聚合缓存由既有聚合与新增 62 张已映射表合并，缓存只含报告统计、会话标签和覆盖标志，不含消息正文；缓存受代码校验且位于 Git 忽略的 `.runtime`。不得提交真实账号、消息或真实报告统计。

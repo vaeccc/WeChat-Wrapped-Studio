@@ -63,6 +63,8 @@ class SnapshotStats:
     year_message_count: int
     page_count: int
     matched_tables: int
+    session_mapped_tables: int
+    shard_name2id_mapped_tables: int
     excluded_tables: int
     excluded_all_time_count: int
     excluded_year_count: int
@@ -161,18 +163,30 @@ def _account_inventory(folder: Path, year: int) -> dict[str, Any] | None:
             if not {"username", "remark", "nick_name"}.issubset(columns):
                 return None
             names: dict[str, str] = {}
+            contact_usernames: set[str] = set()
             for username, remark, nickname in contact.execute(
                 "SELECT username,remark,nick_name FROM contact WHERE typeof(username)='text'"
             ):
+                contact_usernames.add(username)
                 label = remark if isinstance(remark, str) and remark.strip() else nickname
                 if isinstance(label, str) and label.strip():
                     names[username] = label.strip()
+            chatroom_usernames: set[str] = set()
+            if "chat_room" in contact_tables:
+                chatroom_columns = {r[1] for r in contact.execute("PRAGMA table_info(chat_room)")}
+                if "username" in chatroom_columns:
+                    chatroom_usernames = {
+                        r[0]
+                        for r in contact.execute(
+                            "SELECT username FROM chat_room WHERE typeof(username)='text'"
+                        )
+                    }
         catalog = {}
         for digest, username in session_map.items():
             kind = (
                 "group"
-                if username.endswith("@chatroom")
-                else ("person" if username in names else "unknown")
+                if username.endswith("@chatroom") or username in chatroom_usernames
+                else ("person" if username in contact_usernames else "unknown")
             )
             catalog[digest] = {
                 "id": digest,
@@ -182,6 +196,7 @@ def _account_inventory(folder: Path, year: int) -> dict[str, Any] | None:
 
         matched: list[tuple[Path, str, str]] = []
         multiplicity: Counter[str] = Counter()
+        mapping_sources: Counter[str] = Counter()
         excluded_tables = excluded_rows = excluded_year_rows = all_rows = matched_rows = 0
         unrecognized_tables = 0
         start, end = _year_bounds(year)
@@ -195,6 +210,22 @@ def _account_inventory(folder: Path, year: int) -> dict[str, Any] | None:
                         "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
                     )
                 ]
+                shard_session_map: dict[str, list[str]] = {}
+                if "Name2Id" in tables:
+                    name2id_columns = {
+                        r[1] for r in connection.execute("PRAGMA table_info(Name2Id)")
+                    }
+                    if {"user_name", "is_session"}.issubset(name2id_columns):
+                        for (username,) in connection.execute(
+                            "SELECT user_name FROM Name2Id "
+                            "WHERE typeof(user_name)='text' "
+                            "AND typeof(is_session)='integer' AND is_session=1"
+                        ):
+                            if username:
+                                digest = hashlib.md5(
+                                    username.encode("utf-8"), usedforsecurity=False
+                                ).hexdigest()
+                                shard_session_map.setdefault(digest, []).append(username)
                 for table in tables:
                     match = _TABLE.fullmatch(table)
                     if not match:
@@ -206,7 +237,26 @@ def _account_inventory(folder: Path, year: int) -> dict[str, Any] | None:
                     all_rows += count
                     key = match.group(1).lower()
                     columns = {r[1] for r in connection.execute(f"PRAGMA table_info({q})")}
-                    if key not in catalog or not _REQUIRED_MESSAGE_COLUMNS.issubset(columns):
+                    username = session_map.get(key)
+                    mapping_source = "session_table" if username is not None else None
+                    if username is None and len(shard_session_map.get(key, ())) == 1:
+                        username = shard_session_map[key][0]
+                        mapping_source = "shard_name2id_is_session"
+                        kind = (
+                            "group"
+                            if username.endswith("@chatroom") or username in chatroom_usernames
+                            else ("person" if username in contact_usernames else "unknown")
+                        )
+                        catalog[key] = {
+                            "id": key,
+                            "name": names.get(username, f"未命名会话 · {key[:6]}"),
+                            "kind": kind,
+                        }
+                    if (
+                        username is None
+                        or mapping_source is None
+                        or not _REQUIRED_MESSAGE_COLUMNS.issubset(columns)
+                    ):
                         excluded_tables += 1
                         excluded_rows += count
                         if "create_time" in columns:
@@ -217,6 +267,7 @@ def _account_inventory(folder: Path, year: int) -> dict[str, Any] | None:
                             ).fetchone()[0]
                         continue
                     matched.append((shard, table, key))
+                    mapping_sources[mapping_source] += 1
                     multiplicity[key] += 1
                     matched_rows += count
         if not matched:
@@ -235,6 +286,7 @@ def _account_inventory(folder: Path, year: int) -> dict[str, Any] | None:
             "conversations": catalog,
             "matched": matched,
             "matched_tables": len(matched),
+            "mapping_sources": mapping_sources,
             "excluded_tables": excluded_tables,
             "excluded_rows": excluded_rows,
             "excluded_year_rows": excluded_year_rows,
@@ -347,6 +399,8 @@ def _scan_inventory(inventory: dict[str, Any], year: int) -> SnapshotStats:
         year_message_count=sum(monthly),
         page_count=page_count,
         matched_tables=inventory["matched_tables"],
+        session_mapped_tables=inventory["mapping_sources"]["session_table"],
+        shard_name2id_mapped_tables=inventory["mapping_sources"]["shard_name2id_is_session"],
         excluded_tables=inventory["excluded_tables"],
         excluded_all_time_count=inventory["excluded_rows"],
         excluded_year_count=inventory["excluded_year_rows"],
@@ -507,6 +561,8 @@ def report_for_scope(
             "matched_messages_in_selected_snapshots": total,
             "all_time_matched_messages": stats.all_time_matched_count,
             "matched_tables": stats.matched_tables,
+            "session_table_mapped_tables": stats.session_mapped_tables,
+            "shard_name2id_is_session_mapped_tables": stats.shard_name2id_mapped_tables,
             "excluded_tables": stats.excluded_tables,
             "other_snapshots_not_merged": stats.other_snapshot_count,
             "excluded_all_time_rows": stats.excluded_all_time_count,
